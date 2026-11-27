@@ -20,3 +20,5 @@ web/static/snapshots/
 # OS
 .DS_Store
 Thumbs.db
+D:/violawatch/plate_debug
+ngrok.exe
