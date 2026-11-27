@@ -16,6 +16,9 @@ class ViolationDetector:
         self.db             = db
         self.on_violation   = on_violation
         self.processor      = FrameProcessor(cfg.CONFIDENCE)
+        # Optional: record a violation ONLY when its full plate number was read
+        # (config.ini  [detection] require_plate = true).  Default: false = record every violation.
+        self.REQUIRE_PLATE  = str(cfg.get("detection", "require_plate", "false")).strip().lower() in ("1", "true", "yes", "on")
         self.is_running     = False
         self.cap            = None
         self._lock          = threading.Lock()
@@ -170,9 +173,11 @@ class ViolationDetector:
 
                 # Save after 2 hits — enough to confirm, avoid false positives
                 if t["hits"] >= 2:
-                    t["saved"] = True
                     if t["plate"]: t["best_v"]["plate"] = t["plate"]
                     plate = t["best_v"].get("plate","UNKNOWN")
+                    if self.REQUIRE_PLATE and plate == "UNKNOWN":
+                        continue          # keep tracking this bike until a full plate is read
+                    t["saved"] = True
                     if plate != "UNKNOWN" and plate in saved_plates:
                         print(f"[Video] Duplicate plate {plate} skipped")
                         continue
@@ -187,10 +192,12 @@ class ViolationDetector:
             for mid in stale:
                 t = moto_tracks.pop(mid)
                 # If seen only once and never saved — save on exit
-                if not t["saved"] and t["hits"] == 1:
+                if not t["saved"] and t["hits"] >= 1:
                     if t["plate"]: t["best_v"]["plate"] = t["plate"]
                     plate = t["best_v"].get("plate","UNKNOWN")
-                    if plate == "UNKNOWN" or plate not in saved_plates:
+                    if self.REQUIRE_PLATE and plate == "UNKNOWN":
+                        print(f"[Video] Moto#{mid} skipped: no full plate number read")
+                    elif plate == "UNKNOWN" or plate not in saved_plates:
                         self._save_violation(t["best_frame"], t["best_v"], "video")
                         if plate != "UNKNOWN": saved_plates.add(plate)
                         violations_count += 1
@@ -207,7 +214,9 @@ class ViolationDetector:
             if not t["saved"] and t["hits"] >= 1:
                 if t["plate"]: t["best_v"]["plate"] = t["plate"]
                 plate = t["best_v"].get("plate","UNKNOWN")
-                if plate == "UNKNOWN" or plate not in saved_plates:
+                if self.REQUIRE_PLATE and plate == "UNKNOWN":
+                    print(f"[Video] Moto#{mid} skipped: no full plate number read")
+                elif plate == "UNKNOWN" or plate not in saved_plates:
                     self._save_violation(t["best_frame"], t["best_v"], "video")
                     violations_count += 1
 
@@ -244,10 +253,12 @@ class ViolationDetector:
         if v["confidence"] > buf["last_v"]["confidence"]:
             buf["last_v"] = v; buf["last_frame"] = frame.copy()
         if buf["hits"] >= self.VERIFY_HITS:
-            buf["committed"] = True; self._seen[key] = now
             if buf.get("plate"): buf["last_v"]["plate"] = buf["plate"]
             v = buf["last_v"]
             plate = v.get("plate","UNKNOWN")
+            if self.REQUIRE_PLATE and plate == "UNKNOWN":
+                return                    # not recorded until a full plate number is read
+            buf["committed"] = True; self._seen[key] = now
             if plate != "UNKNOWN":
                 pk = (plate, v["type"])
                 if now - self._seen.get(pk,0) < self.COOLDOWN*2: return

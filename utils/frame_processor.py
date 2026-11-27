@@ -7,10 +7,11 @@ Frame Processor — Production-Grade Detection Pipeline v3
 import cv2
 import numpy as np
 from typing import List, Tuple, Dict, Optional
-import sys, os
+import sys, os, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from utils.plate_reader import PlateReader
+from utils.plate_reader import PlateReader, consensus_plate
+from utils import plate_reader as _prm
 
 
 class FrameProcessor:
@@ -43,6 +44,21 @@ class FrameProcessor:
         self.plate_reader.warmup()          # load EasyOCR in background at startup
         self._plate_mem   = []
         self._calls       = 0
+        # [detection] read_plates = true/false  -> false = helmet detection only, no plate OCR
+        try:
+            import config as _c
+            self.read_plates = str(_c.get("detection", "read_plates",
+                                          os.environ.get("READ_PLATES", "true"))).strip().lower() in ("1", "true", "yes", "on")
+        except Exception:
+            self.read_plates = True
+        # A plate is only reported after this many frames read the SAME plate (config.ini
+        # [detection] plate_min_agree, default 2). 1 = accept a single read (more wrong plates).
+        try:
+            import config as _cfg
+            self.plate_min_agree = max(1, int(_cfg.get("detection", "plate_min_agree",
+                                                       os.environ.get("PLATE_MIN_AGREE", "2"))))
+        except Exception:
+            self.plate_min_agree = 2
         self._load_models()
 
     def _load_models(self):
@@ -169,7 +185,12 @@ class FrameProcessor:
         # Step 4: Plate reading (shared reader, voting per motorcycle)
         self._calls += 1
         for v in violations:
-            plate, _q = self._resolve_plate(frame, v)
+            plate = None
+            if self.read_plates:
+                try:
+                    plate, _q = self._resolve_plate(frame, v)
+                except Exception as e:      # a plate problem must NEVER cost us the helmet detection
+                    print(f"[Processor] plate reading failed (ignored): {e}")
             if plate:
                 v["plate"] = plate
                 bx1, _, bx2, by2 = v["bbox"]
@@ -182,8 +203,9 @@ class FrameProcessor:
 
     # ── PLATE VOTING ──────────────────────────────────────────────────────
 
-    PLATE_MAX_READS = 5      # never OCR the same bike more than this many times
-    PLATE_DONE_SCORE = 1.5   # stop once votes for one plate add up to this
+    PLATE_MAX_READS = 8      # never OCR the same bike more than this many times
+    PLATE_DONE_SCORE = 2.0   # stop once the full-length reads add up to this much evidence
+    PLATE_TIME_BUDGET = 8.0  # seconds of OCR we may spend on ONE bike, then we stop trying
 
     def _match_plate_mem(self, mbox):
         """Find the memory entry of the same motorcycle (IoU or close centre)."""
@@ -199,24 +221,40 @@ class FrameProcessor:
         return best
 
     def _resolve_plate(self, frame, v):
-        """Read the plate for this violation (or reuse what we already know)."""
+        """
+        Read the plate for this violation, keeping a short memory per motorcycle.
+        Only FULL-length plates are kept. The final plate is a character-by-character vote
+        over the reads from different frames (falls back to the best single read).
+        """
         mbox = v.get("moto_bbox") or v["bbox"]
         m = self._match_plate_mem(mbox)
         if m is None:
-            m = {"bbox": mbox, "votes": {}, "reads": 0, "done": False,
-                 "plate": None, "score": 0.0, "seen": self._calls}
+            m = {"bbox": mbox, "votes": {}, "reads": 0, "done": False, "good": [],
+                 "plate": None, "score": 0.0, "seen": self._calls, "spent": 0.0}
             self._plate_mem.append(m)
         m["bbox"], m["seen"] = mbox, self._calls
 
-        if not m["done"] and m["reads"] < self.PLATE_MAX_READS:
+        max_reads = self.PLATE_MAX_READS if _prm._get_alpr() is not None else 2   # EasyOCR alone is slow
+        if not m["done"] and m["reads"] < max_reads and m["spent"] < self.PLATE_TIME_BUDGET:
             m["reads"] += 1
+            t0 = time.perf_counter()
             plate, q = self.plate_reader.read(frame, v.get("moto_bbox"), v["bbox"])
+            m["spent"] += time.perf_counter() - t0
             if plate:
+                m["good"].append((plate, q))
                 m["votes"][plate] = m["votes"].get(plate, 0.0) + q
-            if m["votes"]:
-                m["plate"] = max(m["votes"], key=m["votes"].get)
-                m["score"] = m["votes"][m["plate"]]
-                if m["score"] >= self.PLATE_DONE_SCORE:
+            if m["good"]:
+                best_exact = max(m["votes"], key=m["votes"].get)
+                cons = consensus_plate(m["good"])
+                support = lambda s: sum(1 for pl, _ in m["good"] if pl == s)
+                pick = None
+                for cand in (cons, best_exact):          # vote result first, then best single read
+                    if cand and support(cand) >= self.plate_min_agree:
+                        pick = cand
+                        break
+                m["plate"] = pick                         # None until enough frames agree
+                m["score"] = sum(w for _, w in m["good"])
+                if pick and m["score"] >= self.PLATE_DONE_SCORE:
                     m["done"] = True
         return m["plate"], m["score"]
 

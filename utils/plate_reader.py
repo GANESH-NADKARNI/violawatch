@@ -47,6 +47,20 @@ LETTER_TO_DIGIT = {"O": "0", "Q": "0", "D": "0", "U": "0", "I": "1", "L": "1",
 DIGIT_TO_LETTER = {"0": "O", "1": "I", "2": "Z", "4": "A", "5": "S", "6": "G",
                    "7": "T", "8": "B"}
 
+def _parse_lengths():
+    """PLATE_LEN env var: '10' (default), '9,10' for older plates, or 'any'."""
+    raw = os.environ.get("PLATE_LEN", "10").strip().lower()
+    if raw in ("", "0", "any"):
+        return None
+    try:
+        return frozenset(int(x) for x in raw.split(",") if x.strip())
+    except ValueError:
+        return frozenset({10})
+
+
+ALLOWED_LENGTHS = _parse_lengths()   # a plate shorter than this is a PARTIAL read -> rejected
+_UNSET = object()
+
 SUB_COST = 0.7        # penalty per corrected character
 MAX_COST = 2.0        # reject readings that need more correction than this
 MIN_QUALITY = 0.20    # reject readings with lower overall quality than this
@@ -208,12 +222,14 @@ def _fit_window(w: str) -> Optional[Tuple[str, float]]:
     return best
 
 
-def fit_plate(raw: str) -> Optional[Tuple[str, float]]:
+def fit_plate(raw: str, lengths=_UNSET) -> Optional[Tuple[str, float]]:
     """
     Find the best Indian-plate reading inside a noisy OCR string.
     Tries every window of 6-10 characters, so junk before/after (like the IND
     sticker) is dropped. Returns (plate, cost) or None.
     """
+    if lengths is _UNSET:
+        lengths = ALLOWED_LENGTHS
     s = _clean(raw)
     if s.startswith("IND") and len(s) > 9:      # blue "IND" strip next to the plate
         s = s[3:]
@@ -222,6 +238,8 @@ def fit_plate(raw: str) -> Optional[Tuple[str, float]]:
         return None
     best = None
     for length in range(min(n, 10), 5, -1):
+        if lengths and length not in lengths:
+            continue                              # shorter reads = partial plate, rejected
         for start in range(0, n - length + 1):
             r = _fit_window(s[start:start + length])
             if not r:
@@ -231,6 +249,34 @@ def fit_plate(raw: str) -> Optional[Tuple[str, float]]:
             if cost <= MAX_COST and (best is None or cost < best[1]):
                 best = (plate, cost)
     return best
+
+
+def consensus_plate(reads) -> Optional[str]:
+    """
+    reads: [(plate, weight)] — full-length plates read in different frames.
+    Votes character by character, so one wrong letter in one frame is out-voted by the
+    others (EY / EV / EY  ->  EY). Needs >= 2 reads of the same length. Returns a valid
+    plate string or None.
+    """
+    by_len = {}
+    for plate, w in reads:
+        by_len.setdefault(len(plate), []).append((plate, w))
+    best = None
+    for length, group in by_len.items():
+        if len(group) < 2:
+            continue
+        out = []
+        for i in range(length):
+            tally = {}
+            for plate, w in group:
+                tally[plate[i]] = tally.get(plate[i], 0.0) + w
+            out.append(max(tally, key=tally.get))
+        cand = "".join(out)
+        fit = fit_plate(cand, lengths=None)
+        mass = sum(w for _, w in group)
+        if fit and fit[0] == cand and (best is None or mass > best[1]):
+            best = (cand, mass)
+    return best[0] if best else None
 
 
 # ── Joining EasyOCR boxes into plate-like strings ────────────────────────────
@@ -303,6 +349,7 @@ class PlateReader:
         # cheap on purpose — the heavy models are shared singletons
         self.engine = os.environ.get("PLATE_ENGINE", "auto").strip().lower()
         self.last_engine = None
+        self.last_partials = []     # short reads (e.g. 8-9 chars) seen in the last read() call
 
     def warmup(self):
         """Load the models in the background so the first violation isn't slow."""
@@ -316,6 +363,7 @@ class PlateReader:
     def read(self, frame, moto_bbox=None, head_bbox=None) -> Tuple[Optional[str], float]:
         """Return (plate, quality 0-1) or (None, 0.0). self.last_engine says who read it."""
         self.last_engine = None
+        self.last_partials = []
         if frame is None:
             return None, 0.0
         use_fast = self.engine in ("auto", "fastalpr") and _get_alpr() is not None
@@ -345,31 +393,46 @@ class PlateReader:
                         return best
         return best if best[1] >= MIN_QUALITY else (None, 0.0)
 
+    FAST_ZOOM = 3.0     # zoom the tight plate crop before OCR (measured: more full, correct reads)
+
     def _fast_read(self, region) -> Tuple[Optional[str], float]:
-        """fast-alpr: detect plate(s) in the region, read them, validate as Indian plates."""
+        """
+        fast-alpr: detect plate box(es), zoom the TIGHT crop 3x, OCR it, and keep a FULL-length,
+        valid Indian plate. (Padding the crop was tried and measured WORSE: the OCR reads the
+        border/background as characters.) Shorter reads are remembered in self.last_partials.
+        """
         alpr = _get_alpr()
         if alpr is None or region is None or region.size == 0:
             return None, 0.0
+        reads = []
         try:
             with _ocr_lock:
-                results = alpr.predict(region)
+                for d in alpr.detector.predict(region):
+                    bb = d.bounding_box
+                    x1, y1, x2, y2 = int(bb.x1), int(bb.y1), int(bb.x2), int(bb.y2)
+                    crop = self._crop(region, x1, y1, x2, y2)
+                    if crop is None or crop.shape[1] < 8 or crop.shape[0] < 4:
+                        continue
+                    crop = cv2.resize(crop, None, fx=self.FAST_ZOOM, fy=self.FAST_ZOOM,
+                                      interpolation=cv2.INTER_CUBIC)
+                    o = alpr.ocr.predict(crop)
+                    if o is not None and o.text:
+                        c = o.confidence
+                        c = float(np.mean(c[:len(o.text)])) if isinstance(c, (list, tuple, np.ndarray)) else float(c)
+                        reads.append((o.text, c))
         except Exception as e:
             print(f"[PlateReader] fast-alpr error: {e}")
             return None, 0.0
         best = (None, 0.0)
-        for r in results:
-            o = r.ocr
-            if o is None or not o.text:
-                continue
-            conf = o.confidence
-            conf = float(np.mean(conf)) if isinstance(conf, (list, tuple, np.ndarray)) else float(conf)
-            fit = fit_plate(o.text)
-            if not fit:
-                continue
-            plate, cost = fit
-            q = conf * (1.0 - cost / 3.0)
-            if q > best[1]:
-                best = (plate, q)
+        for text, conf in reads:
+            fit = fit_plate(text)
+            if fit:
+                plate, cost = fit
+                q = conf * (1.0 - cost / 3.0)
+                if q > best[1]:
+                    best = (plate, q)
+            elif fit_plate(text, lengths=None):          # valid-looking but too short -> partial
+                self.last_partials.append(_clean(text))
         return best
 
     # legacy helpers (so old callers keep working)
@@ -395,7 +458,9 @@ class PlateReader:
                     t = r.ocr.text if r.ocr else None
                     fit = fit_plate(t) if t else None
                     lines.append(f"      det conf={r.detection.confidence:.2f}  text={t!r}  "
-                                 + (f"-> valid plate {fit[0]}" if fit else "-> not a valid Indian plate"))
+                                 + (f"-> valid plate {fit[0]}" if fit else
+                                  ("-> PARTIAL (too short, need " + ",".join(map(str, sorted(ALLOWED_LENGTHS or []))) + " chars)"
+                                   if (t and fit_plate(t, lengths=None)) else "-> not a valid Indian plate")))
         reader = _get_reader()
         if reader is None:
             return lines + ["EasyOCR not available"]
