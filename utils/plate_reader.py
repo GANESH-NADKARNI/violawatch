@@ -334,6 +334,19 @@ def _build_candidates(dets) -> List[Tuple[str, float]]:
     return cands
 
 
+def enhance_for_viewing(img, target_w=900):
+    """Make a small plate crop easy for a person to READ: zoom, local contrast, sharpen."""
+    h, w = img.shape[:2]
+    scale = max(1.0, min(6.0, target_w / float(max(w, 1))))
+    if scale > 1.0:
+        img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_LANCZOS4)
+    l, a, b = cv2.split(cv2.cvtColor(img, cv2.COLOR_BGR2LAB))
+    l = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(l)       # local contrast on brightness only
+    img = cv2.cvtColor(cv2.merge((l, a, b)), cv2.COLOR_LAB2BGR)
+    blur = cv2.GaussianBlur(img, (0, 0), 1.6)
+    return cv2.addWeighted(img, 1.6, blur, -0.6, 0)                         # unsharp mask
+
+
 # ── Main class ───────────────────────────────────────────────────────────────
 
 class PlateReader:
@@ -434,6 +447,48 @@ class PlateReader:
             elif fit_plate(text, lengths=None):          # valid-looking but too short -> partial
                 self.last_partials.append(_clean(text))
         return best
+
+    def locate_plate(self, region):
+        """Tight (x1, y1, x2, y2) of the most likely plate in `region` using the fast-alpr detector, else None."""
+        alpr = _get_alpr()
+        if alpr is None or region is None or region.size == 0:
+            return None
+        try:
+            with _ocr_lock:
+                dets = alpr.detector.predict(region)
+            if not dets:
+                return None
+            rw = region.shape[1]
+            for d in sorted(dets, key=lambda d: -d.confidence):      # best first, but must LOOK like a plate
+                bb = d.bounding_box
+                x1, y1, x2, y2 = int(bb.x1), int(bb.y1), int(bb.x2), int(bb.y2)
+                bw, bh = x2 - x1, y2 - y1
+                if bw >= 24 and bh >= 8 and bw >= 0.06 * rw and 1.2 <= bw / float(bh) <= 8.0:
+                    return x1, y1, x2, y2
+            return None
+        except Exception as e:
+            print(f"[PlateReader] locate error: {e}")
+            return None
+
+    def plate_image(self, frame, moto_bbox=None, head_bbox=None):
+        """
+        A clear, enlarged picture of the number plate for people to read (no OCR needed).
+        Returns (image_or_None, found):
+          found=True  -> the plate was located and cropped (zoomed + contrast + sharpened)
+          found=False -> not located; returns the zoomed, enhanced motorcycle area instead
+        """
+        regions = self._regions(frame, moto_bbox, head_bbox)
+        for region, _ref_w in regions:
+            box = self.locate_plate(region)
+            if box:
+                x1, y1, x2, y2 = box
+                bw, bh = x2 - x1, y2 - y1
+                crop = self._crop(region, x1 - 0.10 * bw, y1 - 0.25 * bh, x2 + 0.10 * bw, y2 + 0.25 * bh)
+                if crop is not None:
+                    return enhance_for_viewing(crop, 900), True
+        if regions:
+            return enhance_for_viewing(regions[0][0], 1000), False
+        return None, False
 
     # legacy helpers (so old callers keep working)
     def read_from_region(self, frame, head_bbox, expand=120) -> Optional[str]:

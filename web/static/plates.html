@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ViolaWatch — Number Plates</title>
+<style>
+  :root { --bg:#0a0e14; --panel:#101722; --line:#1e2a3a; --text:#d6e2f0; --dim:#7d8da3; --cyan:#00d4ff; --red:#ff4d5e; --green:#27e08f; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family: "Segoe UI", system-ui, Arial, sans-serif; }
+  header { display:flex; align-items:center; gap:16px; flex-wrap:wrap; padding:14px 20px; background:var(--panel); border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+  header h1 { margin:0; font-size:18px; letter-spacing:.5px; }
+  header h1 span { color:var(--cyan); }
+  header a, header button, header label { color:var(--dim); font-size:13px; text-decoration:none; }
+  header a:hover { color:var(--cyan); }
+  header button { background:transparent; border:1px solid var(--line); border-radius:6px; padding:6px 12px; cursor:pointer; color:var(--text); }
+  header button:hover { border-color:var(--cyan); color:var(--cyan); }
+  .spacer { flex:1; }
+  #status { font-size:12px; color:var(--dim); }
+  main { padding:20px; display:grid; grid-template-columns:repeat(auto-fill, minmax(360px, 1fr)); gap:18px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  .plateimg { background:#000; display:flex; align-items:center; justify-content:center; min-height:150px; }
+  .plateimg img { width:100%; display:block; cursor:zoom-in; }
+  .plateimg .nopic { color:var(--dim); font-size:13px; padding:30px 16px; text-align:center; }
+  .info { padding:12px 14px; }
+  .plate { font-family: Consolas, "Courier New", monospace; font-size:22px; letter-spacing:2px; font-weight:700; }
+  .plate.read { color:var(--green); }
+  .plate.unread { color:#ffb020; font-size:14px; letter-spacing:.3px; font-weight:600; }
+  .meta { display:flex; gap:12px; flex-wrap:wrap; font-size:12px; color:var(--dim); margin-top:6px; }
+  .tag { color:var(--red); border:1px solid #5a2430; border-radius:4px; padding:1px 6px; }
+  .rider { display:flex; gap:10px; align-items:center; margin-top:10px; font-size:12px; color:var(--dim); }
+  .rider img { height:54px; border-radius:6px; border:1px solid var(--line); }
+  #empty, #err { grid-column:1/-1; text-align:center; color:var(--dim); padding:60px 10px; }
+  #err { color:var(--red); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Viola<span>Watch</span> &mdash; Number Plates</h1>
+  <a href="/">&larr; Dashboard</a>
+  <span class="spacer"></span>
+  <label><input type="checkbox" id="onlyText"> only where plate text was read</label>
+  <label><input type="checkbox" id="auto" checked> auto-refresh</label>
+  <button id="reload" type="button">Refresh</button>
+  <span id="status"></span>
+</header>
+<main id="grid"></main>
+
+<script>
+(function () {
+  var API = window.location.origin + '/api';
+  var grid = document.getElementById('grid');
+  var statusEl = document.getElementById('status');
+  var onlyText = document.getElementById('onlyText');
+  var autoBox = document.getElementById('auto');
+  var lastKey = '';
+
+  // The API may return a bare array or an object wrapping one. Accept both.
+  function extractList(d) {
+    if (Array.isArray(d)) return d;
+    if (d && typeof d === 'object') {
+      var keys = ['violations', 'data', 'items', 'results', 'records'];
+      for (var i = 0; i < keys.length; i++) if (Array.isArray(d[keys[i]])) return d[keys[i]];
+      for (var k in d) if (Array.isArray(d[k])) return d[k];
+    }
+    return [];
+  }
+  function baseName(p) { return String(p || '').split(/[\\/]/).pop(); }
+  // The backend saves the clear plate picture as <snapshot name>_plate.jpg
+  function plateName(snap) { var b = baseName(snap); return b ? b.replace(/\.jpe?g$/i, '') + '_plate.jpg' : ''; }
+  function imgUrl(name) { return API + '/images/' + encodeURIComponent(name); }
+  function plateText(v) {
+    var t = String(v.plate_number || '').trim();
+    return (t && t.toUpperCase() !== 'UNKNOWN') ? t : '';
+  }
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+
+  function card(v) {
+    var c = el('div', 'card');
+    var box = el('div', 'plateimg');
+    var pn = plateName(v.snapshot_path);
+    var sn = baseName(v.snapshot_path);
+
+    if (pn) {
+      var img = document.createElement('img');
+      img.alt = 'number plate';
+      img.src = imgUrl(pn);
+      img.title = 'Click to open full size';
+      img.addEventListener('click', function () { window.open(img.src, '_blank'); });
+      img.addEventListener('error', function () {            // older record: no plate picture saved
+        box.textContent = '';
+        box.appendChild(el('div', 'nopic', 'No plate picture for this record (made before this feature).'));
+      });
+      box.appendChild(img);
+    } else {
+      box.appendChild(el('div', 'nopic', 'No image saved for this record.'));
+    }
+    c.appendChild(box);
+
+    var info = el('div', 'info');
+    var txt = plateText(v);
+    info.appendChild(txt ? el('div', 'plate read', txt)
+                         : el('div', 'plate unread', 'Plate text not read \u2014 see the picture'));
+    var meta = el('div', 'meta');
+    meta.appendChild(el('span', 'tag', String(v.violation_type || 'violation').replace(/_/g, ' ')));
+    meta.appendChild(el('span', '', '#' + (v.id !== undefined ? v.id : '?')));
+    if (v.timestamp) meta.appendChild(el('span', '', String(v.timestamp)));
+    if (v.confidence !== undefined && v.confidence !== null)
+      meta.appendChild(el('span', '', Math.round(Number(v.confidence) * 100) + '% conf'));
+    info.appendChild(meta);
+
+    if (sn) {
+      var rider = el('div', 'rider');
+      var th = document.createElement('img');
+      th.alt = 'rider'; th.src = imgUrl(sn);
+      th.addEventListener('error', function () { rider.style.display = 'none'; });
+      rider.appendChild(th);
+      rider.appendChild(el('span', '', 'rider snapshot'));
+      info.appendChild(rider);
+    }
+    c.appendChild(info);
+    return c;
+  }
+
+  function render(list) {
+    grid.textContent = '';
+    if (onlyText.checked) list = list.filter(function (v) { return plateText(v); });
+    if (!list.length) {
+      grid.appendChild(el('div', '', onlyText.checked ? 'No violations with readable plate text yet.' : 'No violations recorded yet.')).id = 'empty';
+      return;
+    }
+    list.forEach(function (v) { grid.appendChild(card(v)); });
+  }
+
+  function load() {
+    return fetch(API + '/violations?limit=100&page=1')
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function (d) {
+        var list = extractList(d);
+        var key = JSON.stringify(list.map(function (v) { return [v.id, v.plate_number, v.snapshot_path]; })) + onlyText.checked;
+        if (key !== lastKey) { lastKey = key; render(list); }   // don't redraw (and flicker) if nothing changed
+        statusEl.textContent = list.length + ' violation(s) \u2022 updated ' + new Date().toLocaleTimeString();
+      })
+      .catch(function (e) {
+        grid.textContent = '';
+        grid.appendChild(el('div', '', 'Could not load violations (' + e.message + '). Is the server running?')).id = 'err';
+        lastKey = '';
+      });
+  }
+
+  document.getElementById('reload').addEventListener('click', function () { lastKey = ''; load(); });
+  onlyText.addEventListener('change', function () { lastKey = ''; load(); });
+  setInterval(function () { if (autoBox.checked) load(); }, 5000);
+  load();
+})();
+</script>
+</body>
+</html>

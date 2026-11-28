@@ -44,13 +44,15 @@ class FrameProcessor:
         self.plate_reader.warmup()          # load EasyOCR in background at startup
         self._plate_mem   = []
         self._calls       = 0
-        # [detection] read_plates = true/false  -> false = helmet detection only, no plate OCR
+        # [detection] read_plates = auto | true | false
+        #   auto  (default) = read plate TEXT only if the fast engine (fast-alpr) is installed
+        #   false           = helmet detection only, no plate OCR at all
         try:
             import config as _c
             self.read_plates = str(_c.get("detection", "read_plates",
-                                          os.environ.get("READ_PLATES", "true"))).strip().lower() in ("1", "true", "yes", "on")
+                                          os.environ.get("READ_PLATES", "auto"))).strip().lower()
         except Exception:
-            self.read_plates = True
+            self.read_plates = "auto"
         # A plate is only reported after this many frames read the SAME plate (config.ini
         # [detection] plate_min_agree, default 2). 1 = accept a single read (more wrong plates).
         try:
@@ -186,7 +188,7 @@ class FrameProcessor:
         self._calls += 1
         for v in violations:
             plate = None
-            if self.read_plates:
+            if self._plates_enabled():
                 try:
                     plate, _q = self._resolve_plate(frame, v)
                 except Exception as e:      # a plate problem must NEVER cost us the helmet detection
@@ -206,6 +208,17 @@ class FrameProcessor:
     PLATE_MAX_READS = 8      # never OCR the same bike more than this many times
     PLATE_DONE_SCORE = 2.0   # stop once the full-length reads add up to this much evidence
     PLATE_TIME_BUDGET = 8.0  # seconds of OCR we may spend on ONE bike, then we stop trying
+
+    def _plates_enabled(self):
+        m = self.read_plates
+        if isinstance(m, bool):
+            return m
+        m = str(m).strip().lower()
+        if m in ("1", "true", "yes", "on"):
+            return True
+        if m in ("0", "false", "no", "off"):
+            return False
+        return _prm._get_alpr() is not None          # auto: only when the fast engine is available
 
     def _match_plate_mem(self, mbox):
         """Find the memory entry of the same motorcycle (IoU or close centre)."""

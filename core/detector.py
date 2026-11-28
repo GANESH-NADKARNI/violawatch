@@ -155,6 +155,7 @@ class ViolationDetector:
                         "bbox": moto_bbox, "saved": False,
                         "hits": 0, "best_frame": frame.copy(),
                         "best_v": v, "last_fc": fc, "plate": None,
+                        "pf": None, "pf_score": 0.0,
                     }
 
                 t = moto_tracks[mid]
@@ -162,11 +163,24 @@ class ViolationDetector:
                 t["last_fc"] = fc
                 seen_ids.add(mid)
 
-                if t["saved"]: continue
+                if t["saved"]:
+                    # Saved early (often while the bike is still far). If a clearly better view of
+                    # the plate shows up later, overwrite the plate picture (the DB row is unchanged).
+                    if t.get("snap") and cfg.SAVE_SNAPS:
+                        sc = self._view_score(frame, moto_bbox)
+                        if sc > 1.3 * t["pf_score"]:
+                            t["pf_score"] = sc
+                            self._save_plate_image(frame, {"moto_bbox": moto_bbox, "bbox": v["bbox"]},
+                                                   (frame, moto_bbox),
+                                                   os.path.join(cfg.SNAPSHOT_DIR, t["snap"][:-4] + "_plate.jpg"))
+                    continue
 
                 t["hits"] += 1
                 if v.get("plate", "UNKNOWN") != "UNKNOWN":
                     t["plate"] = v["plate"]          # latest voted plate for this bike
+                sc = self._view_score(frame, moto_bbox)      # keep the sharpest, closest view of this bike
+                if t["pf"] is None or sc > t["pf_score"]:
+                    t["pf_score"], t["pf"] = sc, (frame.copy(), moto_bbox)
                 if v["confidence"] > t["best_v"]["confidence"]:
                     t["best_frame"] = frame.copy()
                     t["best_v"]     = v
@@ -174,6 +188,7 @@ class ViolationDetector:
                 # Save after 2 hits — enough to confirm, avoid false positives
                 if t["hits"] >= 2:
                     if t["plate"]: t["best_v"]["plate"] = t["plate"]
+                    t["best_v"]["plate_src"] = t.get("pf")
                     plate = t["best_v"].get("plate","UNKNOWN")
                     if self.REQUIRE_PLATE and plate == "UNKNOWN":
                         continue          # keep tracking this bike until a full plate is read
@@ -181,7 +196,7 @@ class ViolationDetector:
                     if plate != "UNKNOWN" and plate in saved_plates:
                         print(f"[Video] Duplicate plate {plate} skipped")
                         continue
-                    self._save_violation(t["best_frame"], t["best_v"], "video")
+                    t["snap"] = self._save_violation(t["best_frame"], t["best_v"], "video")
                     if plate != "UNKNOWN": saved_plates.add(plate)
                     violations_count += 1
                     print(f"[Video] ✅ Moto#{mid} saved  hits={t['hits']}  plate={plate}")
@@ -194,6 +209,7 @@ class ViolationDetector:
                 # If seen only once and never saved — save on exit
                 if not t["saved"] and t["hits"] >= 1:
                     if t["plate"]: t["best_v"]["plate"] = t["plate"]
+                    t["best_v"]["plate_src"] = t.get("pf")
                     plate = t["best_v"].get("plate","UNKNOWN")
                     if self.REQUIRE_PLATE and plate == "UNKNOWN":
                         print(f"[Video] Moto#{mid} skipped: no full plate number read")
@@ -213,6 +229,7 @@ class ViolationDetector:
         for mid, t in moto_tracks.items():
             if not t["saved"] and t["hits"] >= 1:
                 if t["plate"]: t["best_v"]["plate"] = t["plate"]
+                t["best_v"]["plate_src"] = t.get("pf")
                 plate = t["best_v"].get("plate","UNKNOWN")
                 if self.REQUIRE_PLATE and plate == "UNKNOWN":
                     print(f"[Video] Moto#{mid} skipped: no full plate number read")
@@ -242,18 +259,24 @@ class ViolationDetector:
         if now - self._seen.get(key,0) < self.COOLDOWN: return
         buf = self._verify_buf.get(key)
         if buf is None or proc_frame-buf["first_frame"] > self.VERIFY_WINDOW:
+            mb0 = v.get("moto_bbox") or v["bbox"]; sc0 = self._view_score(frame, mb0)
             self._verify_buf[key] = {"hits":1,"first_frame":proc_frame,
                 "committed":False,"last_v":v,"last_frame":frame.copy(),
-                "plate": v.get("plate") if v.get("plate","UNKNOWN") != "UNKNOWN" else None}
+                "plate": v.get("plate") if v.get("plate","UNKNOWN") != "UNKNOWN" else None,
+                "pf": (frame.copy(), mb0), "pf_score": sc0}
             return
         if buf["committed"]: return
         buf["hits"] += 1
         if v.get("plate", "UNKNOWN") != "UNKNOWN":
             buf["plate"] = v["plate"]
+        mb = v.get("moto_bbox") or v["bbox"]; sc = self._view_score(frame, mb)
+        if sc > buf["pf_score"]:
+            buf["pf_score"], buf["pf"] = sc, (frame.copy(), mb)
         if v["confidence"] > buf["last_v"]["confidence"]:
             buf["last_v"] = v; buf["last_frame"] = frame.copy()
         if buf["hits"] >= self.VERIFY_HITS:
             if buf.get("plate"): buf["last_v"]["plate"] = buf["plate"]
+            buf["last_v"]["plate_src"] = buf.get("pf")
             v = buf["last_v"]
             plate = v.get("plate","UNKNOWN")
             if self.REQUIRE_PLATE and plate == "UNKNOWN":
@@ -268,7 +291,42 @@ class ViolationDetector:
 
     # ── SAVE ─────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _view_score(frame, moto):
+        """Higher = sharper AND closer view of the motorcycle (best frame for reading its plate)."""
+        try:
+            H, W = frame.shape[:2]
+            x1, y1, x2, y2 = max(0, int(moto[0])), max(0, int(moto[1])), min(W, int(moto[2])), min(H, int(moto[3]))
+            if x2 - x1 < 20 or y2 - y1 < 20:
+                return 0.0
+            g = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+            g = cv2.resize(g, (256, max(8, int(256 * g.shape[0] / g.shape[1]))))
+            return float(cv2.Laplacian(g, cv2.CV_64F).var()) * (x2 - x1)
+        except Exception:
+            return 0.0
+
+    def _save_plate_image(self, frame, v, src, path):
+        """Save a clear, enlarged picture of the number plate (shown on the website). Never raises."""
+        try:
+            if src:
+                pframe, pmoto = src
+                head = None                       # head box belongs to a different frame
+            else:
+                pframe, pmoto, head = frame, v.get("moto_bbox"), v.get("bbox")
+            img, found = self.processor.plate_reader.plate_image(pframe, pmoto, head)
+            if img is None:
+                return
+            if not found:                         # say so, so nobody mistakes it for an exact plate crop
+                bar = np.zeros((34, img.shape[1], 3), np.uint8)
+                cv2.putText(bar, "plate not auto-located - zoomed view", (10, 23),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+                img = np.vstack([bar, img])
+            cv2.imwrite(path, img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        except Exception as e:
+            print(f"[Detector] plate image failed (ignored): {e}")
+
     def _save_violation(self, frame, v, source_type="live"):
+        plate_src = v.pop("plate_src", None)      # frames must not travel into callbacks / JSON
         plate = v.get("plate","UNKNOWN")
         snap_filename = ""
         if cfg.SAVE_SNAPS:
@@ -281,6 +339,7 @@ class ViolationDetector:
             crop = frame[max(0,y1-m):min(H,y2+m), max(0,x1-m):min(W,x2+m)]
             if crop.size>0 and cv2.imwrite(spath, crop):
                 snap_filename = fname
+                self._save_plate_image(frame, v, plate_src, spath[:-4] + "_plate.jpg")
         if self.db:
             self.db.insert_violation({
                 "timestamp":      datetime.now(),
@@ -294,6 +353,7 @@ class ViolationDetector:
         self.stats["total"] += 1
         if "helmet" in v["type"]: self.stats["helmet"] += 1
         if self.on_violation: self.on_violation(v, snap_filename)
+        return snap_filename
 
     # ── HUD ───────────────────────────────────────────────────────────────
 
