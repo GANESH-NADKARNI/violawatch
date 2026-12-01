@@ -483,7 +483,7 @@ class PlateReader:
             if box:
                 x1, y1, x2, y2 = box
                 bw, bh = x2 - x1, y2 - y1
-                crop = self._crop(region, x1 - 0.10 * bw, y1 - 0.25 * bh, x2 + 0.10 * bw, y2 + 0.25 * bh)
+                crop = self._crop(region, x1 - 0.25 * bw, y1 - 0.45 * bh, x2 + 0.25 * bw, y2 + 0.45 * bh)   # generous: never cut a character
                 if crop is not None:
                     return enhance_for_viewing(crop, 900), True
         if regions:
