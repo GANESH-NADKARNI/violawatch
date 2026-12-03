@@ -53,7 +53,7 @@ Each processed frame goes through these steps (`utils/frame_processor.py`):
 1. **Heads.** The helmet model (`models/helmet_yolov8n.pt`) finds heads and labels them With / Without Helmet.
 2. **Motorcycles.** The standard COCO model (`yolov8n.pt`) finds motorcycles. (The helmet model only knows heads.)
 3. **Match.** Each head is matched to a motorcycle using a search zone around the bike: 2x the bike's height
-   above it, 50% wider on each side, 30% below. This handles riders sitting above the bike and sidecar bikes.
+   above it, 50% wider on each side, 30% below. This handles riders sitting above the bike and sidecar bikes. A head is assigned to only **one** bike (the one it sits on), so overlapping bike boxes can never report the same rider twice.
 4. **Rider.** Among the heads on one bike, the rider is the **lowest** head (score = 80% vertical + 20% horizontal).
    The others are passengers.
 5. **Violation.** If the rider is *Without Helmet*, it is a violation. Heads that are not on any motorcycle are ignored.
@@ -64,7 +64,7 @@ Each processed frame goes through these steps (`utils/frame_processor.py`):
 | Mode | Rule |
 |---|---|
 | Live camera | Same zone detected **5 times within 60 frames**, then saved. 30 s cooldown per zone |
-| Video file | One frame every 0.5 s is checked. Each bike gets an ID (IoU match, or centre within 220 px). Saved after **2 hits** and **never saved twice** |
+| Video file | One frame every 0.5 s is checked. Each bike gets an ID (IoU match, or centre within 220 px; if the bike box jumps, the rider's **head** is followed instead). Saved after **2 hits** and **never saved twice** |
 
 ---
 
@@ -181,7 +181,7 @@ web/static/snapshots/no_helmet_<plate>_<time>_plate.jpg    clear, enlarged numbe
    ```
 
    It reads the snapshot the Detail panel already shows, derives the matching `_plate.jpg`, and places it under the
-   PLATE box. It was tested against several layouts but not against your exact `index.html`. If it lands in the
+   PLATE box. When the picture is showing, the **"Undetected"** text is hidden (it comes back for old records that have no picture, and a plate that was read as text is never hidden). It was tested against several layouts but not against your exact `index.html`. If it lands in the
    wrong spot, the dashboard needs a direct edit instead.
 
 Only violations recorded **after** installing these files have a plate picture. Older records show
@@ -204,6 +204,7 @@ Rules that make it reliable:
 
 * **Full length only.** A plate must be exactly **10 characters**. Reads with 8 or 9 characters are treated as partial and rejected.
 * **Frames must agree.** A plate is reported only after **2 frames** read the same plate (character-by-character voting).
+* **Only this rider's plate.** The plate search is limited to the rider's own column, and a plate is accepted only if it is in line with the rider's head and below it. The plate of a truck or another vehicle in view is ignored.
 * **Time budget.** At most 8 s of OCR per bike, so a slow engine can never freeze detection.
 * **Plate trouble never costs a detection.** Any plate error is caught and ignored; the helmet detection still saves.
 
@@ -394,7 +395,8 @@ The Docker image installs CPU-only PyTorch to stay under size limits; `easyocr` 
 | **Live camera: cannot open source** | Webcam busy or wrong index. Try 1 or 2, close other apps |
 | **Slow processing** | CPU only. Raise `frame_skip`, set `read_plates = false`, or use a GPU machine |
 | **`gpu=False` in the log** | Your PyTorch is the CPU build, or the GPU isn't NVIDIA. AMD/integrated graphics can't run CUDA |
-| **Same rider saved twice** | Make sure you have the latest `detector.py` (bike ID tracking) |
+| **Same rider saved twice** | Make sure you have the latest `frame_processor.py` and `detector.py` (one bike per head, head-based tracking, duplicate guard) |
+| **Plate picture shows another vehicle's plate** | Fixed in the latest `plate_reader.py` / `detector.py` (plate must be in line with the rider). Records saved earlier keep their old picture; delete them and re-upload the video |
 
 ---
 

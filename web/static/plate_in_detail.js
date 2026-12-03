@@ -65,6 +65,7 @@
     img.title = 'Click to open full size';
     img.style.cssText = 'width:100%;display:block;cursor:zoom-in;';
     img.addEventListener('click', function () { window.open(img.src, '_blank'); });
+    img.addEventListener('load', function () { update(); });          // hide "Undetected" as soon as the picture is there
     img.addEventListener('error', function () {
       box.dataset.failed = '1';
       img.style.display = 'none';
@@ -95,6 +96,16 @@
       var anchor = label ? (label.nextElementSibling || (label.parentElement && label.parentElement.nextElementSibling) || label)
                          : snap.parentElement;               // fallback: right under the snapshot
       if (box.previousElementSibling !== anchor) anchor.insertAdjacentElement('afterend', box);
+
+      // When the plate PICTURE is showing, don't also say "Undetected" in the PLATE box.
+      // (If the text was read, e.g. KA22EY4541, it is left alone. If the picture is missing, "Undetected" stays.)
+      var valueBox = (label && anchor !== label) ? anchor : null;
+      if (valueBox) {
+        var picLoaded = box.dataset.failed !== '1' && box._img.style.display !== 'none' &&
+                        box._img.complete && box._img.naturalWidth > 0;
+        var isUndetected = /^undetected$/i.test((valueBox.textContent || '').trim());
+        valueBox.style.display = (picLoaded && isUndetected) ? 'none' : '';
+      }
 
       if (box.dataset.src !== url) {                         // only touch the picture when the record changes
         box.dataset.src = url; box.dataset.failed = '';

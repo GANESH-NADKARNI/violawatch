@@ -103,11 +103,12 @@ class ViolationDetector:
         moto_tracks   = {}   # id -> {bbox, saved, hits, best_frame, best_v, last_fc}
         next_id       = [0]
         saved_plates  = set()
+        saved_heads   = []     # (frame, head x, head y, head width) of riders already saved
         violations_count = 0
         fc   = 0
         skip = max(int(fps * 0.5), 3)
 
-        def find_track(bbox):
+        def find_track(bbox, head=None):
             x1,y1,x2,y2 = bbox
             cx=(x1+x2)/2; cy=(y1+y2)/2
             # IoU match
@@ -124,6 +125,19 @@ class ViolationDetector:
                 d = ((cx-(tx1+tx2)/2)**2 + (cy-(ty1+ty2)/2)**2)**0.5
                 if d < best_dist:
                     best_dist = d; best_id = mid
+            if best_id is not None: return best_id
+            # The bike box can jump (a wide box covering a truck behind, etc.) but the rider's HEAD moves
+            # smoothly. A track can match only one rider per frame, so two riders never merge.
+            if head is not None:
+                hx1, hy1, hx2, hy2 = head
+                hcx, hcy, hw = (hx1 + hx2) / 2.0, (hy1 + hy2) / 2.0, max(hx2 - hx1, 1)
+                best_d = None
+                for mid, t in moto_tracks.items():
+                    th = t.get("head")
+                    if th is None or t["last_fc"] == fc or fc - t["last_fc"] > skip * 3: continue
+                    dd = ((hcx - (th[0] + th[2]) / 2.0) ** 2 + (hcy - (th[1] + th[3]) / 2.0) ** 2) ** 0.5
+                    if dd < 4.0 * max(hw, max(th[2] - th[0], 1)) and (best_d is None or dd < best_d):
+                        best_d, best_id = dd, mid
             return best_id
 
         def _iou(a, b):
@@ -147,7 +161,7 @@ class ViolationDetector:
             seen_ids = set()
             for v in violations:
                 moto_bbox = v.get("moto_bbox") or v["bbox"]
-                mid = find_track(moto_bbox)
+                mid = find_track(moto_bbox, v["bbox"])
 
                 if mid is None:
                     mid = next_id[0]; next_id[0] += 1
@@ -155,11 +169,12 @@ class ViolationDetector:
                         "bbox": moto_bbox, "saved": False,
                         "hits": 0, "best_frame": frame.copy(),
                         "best_v": v, "last_fc": fc, "plate": None,
-                        "pf": None, "pf_score": 0.0,
+                        "pf": None, "pf_score": 0.0, "head": v["bbox"],
                     }
 
                 t = moto_tracks[mid]
                 t["bbox"]   = moto_bbox
+                t["head"]   = v["bbox"]
                 t["last_fc"] = fc
                 seen_ids.add(mid)
 
@@ -171,7 +186,7 @@ class ViolationDetector:
                         if sc > 1.3 * t["pf_score"]:
                             t["pf_score"] = sc
                             self._save_plate_image(frame, {"moto_bbox": moto_bbox, "bbox": v["bbox"]},
-                                                   (frame, moto_bbox),
+                                                   (frame, moto_bbox, v["bbox"]),
                                                    os.path.join(cfg.SNAPSHOT_DIR, t["snap"][:-4] + "_plate.jpg"))
                     continue
 
@@ -180,7 +195,7 @@ class ViolationDetector:
                     t["plate"] = v["plate"]          # latest voted plate for this bike
                 sc = self._view_score(frame, moto_bbox)      # keep the sharpest, closest view of this bike
                 if t["pf"] is None or sc > t["pf_score"]:
-                    t["pf_score"], t["pf"] = sc, (frame.copy(), moto_bbox)
+                    t["pf_score"], t["pf"] = sc, (frame.copy(), moto_bbox, v["bbox"])
                 if v["confidence"] > t["best_v"]["confidence"]:
                     t["best_frame"] = frame.copy()
                     t["best_v"]     = v
@@ -192,11 +207,17 @@ class ViolationDetector:
                     plate = t["best_v"].get("plate","UNKNOWN")
                     if self.REQUIRE_PLATE and plate == "UNKNOWN":
                         continue          # keep tracking this bike until a full plate is read
+                    if self._dup_recent(saved_heads, t["best_v"]["bbox"], fc, skip):
+                        t["saved"] = True
+                        print(f"[Video] Moto#{mid} skipped: the same rider was just saved")
+                        continue
                     t["saved"] = True
                     if plate != "UNKNOWN" and plate in saved_plates:
                         print(f"[Video] Duplicate plate {plate} skipped")
                         continue
                     t["snap"] = self._save_violation(t["best_frame"], t["best_v"], "video")
+                    hb = t["best_v"]["bbox"]
+                    saved_heads.append((fc, (hb[0] + hb[2]) / 2.0, (hb[1] + hb[3]) / 2.0, max(hb[2] - hb[0], 1)))
                     if plate != "UNKNOWN": saved_plates.add(plate)
                     violations_count += 1
                     print(f"[Video] ✅ Moto#{mid} saved  hits={t['hits']}  plate={plate}")
@@ -263,7 +284,7 @@ class ViolationDetector:
             self._verify_buf[key] = {"hits":1,"first_frame":proc_frame,
                 "committed":False,"last_v":v,"last_frame":frame.copy(),
                 "plate": v.get("plate") if v.get("plate","UNKNOWN") != "UNKNOWN" else None,
-                "pf": (frame.copy(), mb0), "pf_score": sc0}
+                "pf": (frame.copy(), mb0, v["bbox"]), "pf_score": sc0}
             return
         if buf["committed"]: return
         buf["hits"] += 1
@@ -271,7 +292,7 @@ class ViolationDetector:
             buf["plate"] = v["plate"]
         mb = v.get("moto_bbox") or v["bbox"]; sc = self._view_score(frame, mb)
         if sc > buf["pf_score"]:
-            buf["pf_score"], buf["pf"] = sc, (frame.copy(), mb)
+            buf["pf_score"], buf["pf"] = sc, (frame.copy(), mb, v["bbox"])
         if v["confidence"] > buf["last_v"]["confidence"]:
             buf["last_v"] = v; buf["last_frame"] = frame.copy()
         if buf["hits"] >= self.VERIFY_HITS:
@@ -281,7 +302,12 @@ class ViolationDetector:
             plate = v.get("plate","UNKNOWN")
             if self.REQUIRE_PLATE and plate == "UNKNOWN":
                 return                    # not recorded until a full plate number is read
+            if self._dup_head(v["bbox"], now):
+                buf["committed"] = True; self._seen[key] = now
+                print("[Live] skipped: the same rider was just saved")
+                return
             buf["committed"] = True; self._seen[key] = now
+            self._remember_head(v["bbox"], now)
             if plate != "UNKNOWN":
                 pk = (plate, v["type"])
                 if now - self._seen.get(pk,0) < self.COOLDOWN*2: return
@@ -290,6 +316,29 @@ class ViolationDetector:
             self._save_violation(buf["last_frame"], buf["last_v"], "live")
 
     # ── SAVE ─────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _dup_recent(saved_heads, head, fc, skip):
+        """Was (almost) this same rider just saved in an EARLIER sampled frame? (video)"""
+        hx1, hy1, hx2, hy2 = head
+        cx, cy, hw = (hx1 + hx2) / 2.0, (hy1 + hy2) / 2.0, max(hx2 - hx1, 1)
+        for sfc, scx, scy, shw in saved_heads:
+            if sfc != fc and fc - sfc <= skip * 2 and ((cx - scx) ** 2 + (cy - scy) ** 2) ** 0.5 < 2.0 * max(hw, shw):
+                return True
+        return False
+
+    def _dup_head(self, head, now):
+        """Live camera: was this rider (head position) saved within the last 3 seconds?"""
+        rh = self.__dict__.setdefault("_recent_heads", [])
+        rh[:] = [r for r in rh if now - r[0] <= 3.0]
+        hx1, hy1, hx2, hy2 = head
+        cx, cy, hw = (hx1 + hx2) / 2.0, (hy1 + hy2) / 2.0, max(hx2 - hx1, 1)
+        return any(((cx - r[1]) ** 2 + (cy - r[2]) ** 2) ** 0.5 < 2.0 * max(hw, r[3]) for r in rh)
+
+    def _remember_head(self, head, now):
+        rh = self.__dict__.setdefault("_recent_heads", [])
+        hx1, hy1, hx2, hy2 = head
+        rh.append((now, (hx1 + hx2) / 2.0, (hy1 + hy2) / 2.0, max(hx2 - hx1, 1)))
 
     @staticmethod
     def _view_score(frame, moto):
@@ -309,8 +358,8 @@ class ViolationDetector:
         """Save a clear, enlarged picture of the number plate (shown on the website). Never raises."""
         try:
             if src:
-                pframe, pmoto = src
-                head = None                       # head box belongs to a different frame
+                pframe, pmoto = src[0], src[1]
+                head = src[2] if len(src) > 2 else None      # head box of THAT frame (anchors the plate to this rider)
             else:
                 pframe, pmoto, head = frame, v.get("moto_bbox"), v.get("bbox")
             img, found = self.processor.plate_reader.plate_image(pframe, pmoto, head)

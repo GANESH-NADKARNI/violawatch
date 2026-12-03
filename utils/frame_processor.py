@@ -156,8 +156,16 @@ class FrameProcessor:
 
         # Step 3: Match heads to motorcycles
         flagged = set()
-        for moto in motorcycles:
-            on_bike = self._heads_on_moto(moto["bbox"], persons)
+        # Every head belongs to exactly ONE motorcycle (the one it sits on). Without this, a head inside
+        # the zones of two overlapping bike boxes (scooter + a wide box covering a truck) was reported twice.
+        owner = {}
+        for mi, moto in enumerate(motorcycles):
+            for p in self._heads_on_moto(moto["bbox"], persons):
+                d = self._head_bike_distance(moto["bbox"], p["bbox"])
+                if id(p) not in owner or d < owner[id(p)][1]:
+                    owner[id(p)] = (mi, d)
+        for mi, moto in enumerate(motorcycles):
+            on_bike = [p for p in persons if owner.get(id(p), (None,))[0] == mi]
             if not on_bike:
                 continue
             rider = self._identify_rider(moto["bbox"], on_bike)
@@ -270,6 +278,19 @@ class FrameProcessor:
                 if pick and m["score"] >= self.PLATE_DONE_SCORE:
                     m["done"] = True
         return m["plate"], m["score"]
+
+    @staticmethod
+    def _head_bike_distance(vbbox, hbbox):
+        """
+        How well does this head fit sitting on this bike? Smaller = better. Measured in head-sizes:
+        the head should be centred over the bike and its centre about one head-height above the bike's top.
+        """
+        mx1, my1, mx2, _my2 = vbbox
+        hx1, hy1, hx2, hy2 = hbbox
+        hw, hh = max(hx2 - hx1, 1), max(hy2 - hy1, 1)
+        dx = ((hx1 + hx2) / 2.0 - (mx1 + mx2) / 2.0) / hw
+        dy = ((hy1 + hy2) / 2.0 - (my1 - hh)) / hh
+        return (dx * dx + dy * dy) ** 0.5
 
     def _heads_on_moto(self, vbbox, persons):
         mx1,my1,mx2,my2 = vbbox

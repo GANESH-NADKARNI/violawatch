@@ -388,8 +388,8 @@ class PlateReader:
 
         # 1) fast plate-specific engine (cheap, so try it on every region)
         if use_fast:
-            for region, _ref_w in regions:
-                plate, q = self._fast_read(region)
+            for region, _ref_w, org in regions:
+                plate, q = self._fast_read(region, org, head_bbox, moto_bbox)
                 if plate and q > best[1]:
                     best, self.last_engine = (plate, q), "fast-alpr"
                 if best[1] >= GOOD_ENOUGH:
@@ -397,7 +397,7 @@ class PlateReader:
 
         # 2) EasyOCR fallback (slower): zoomed region by region
         if use_easy:
-            for region, ref_w in regions:
+            for region, ref_w, _org in regions:
                 for crop, zoom in self._plate_crops(region, ref_w):
                     plate, q = self._ocr_region(crop, zoom)
                     if plate and q > best[1]:
@@ -408,7 +408,7 @@ class PlateReader:
 
     FAST_ZOOM = 3.0     # zoom the tight plate crop before OCR (measured: more full, correct reads)
 
-    def _fast_read(self, region) -> Tuple[Optional[str], float]:
+    def _fast_read(self, region, origin=(0, 0), head_bbox=None, moto_bbox=None) -> Tuple[Optional[str], float]:
         """
         fast-alpr: detect plate box(es), zoom the TIGHT crop 3x, OCR it, and keep a FULL-length,
         valid Indian plate. (Padding the crop was tried and measured WORSE: the OCR reads the
@@ -423,6 +423,8 @@ class PlateReader:
                 for d in alpr.detector.predict(region):
                     bb = d.bounding_box
                     x1, y1, x2, y2 = int(bb.x1), int(bb.y1), int(bb.x2), int(bb.y2)
+                    if not self._plate_belongs((x1, y1, x2, y2), origin, head_bbox, moto_bbox):
+                        continue                      # another vehicle's plate (e.g. the truck behind)
                     crop = self._crop(region, x1, y1, x2, y2)
                     if crop is None or crop.shape[1] < 8 or crop.shape[0] < 4:
                         continue
@@ -448,24 +450,31 @@ class PlateReader:
                 self.last_partials.append(_clean(text))
         return best
 
-    def locate_plate(self, region):
-        """Tight (x1, y1, x2, y2) of the most likely plate in `region` using the fast-alpr detector, else None."""
+    def locate_plate(self, region, origin=(0, 0), head_bbox=None, moto_bbox=None):
+        """Tight (x1, y1, x2, y2) of this rider's plate in `region` (fast-alpr detector), else None."""
         alpr = _get_alpr()
         if alpr is None or region is None or region.size == 0:
             return None
         try:
             with _ocr_lock:
                 dets = alpr.detector.predict(region)
-            if not dets:
-                return None
             rw = region.shape[1]
-            for d in sorted(dets, key=lambda d: -d.confidence):      # best first, but must LOOK like a plate
+            best, best_score = None, None
+            for d in dets or []:
                 bb = d.bounding_box
                 x1, y1, x2, y2 = int(bb.x1), int(bb.y1), int(bb.x2), int(bb.y2)
                 bw, bh = x2 - x1, y2 - y1
-                if bw >= 24 and bh >= 8 and bw >= 0.06 * rw and 1.2 <= bw / float(bh) <= 8.0:
-                    return x1, y1, x2, y2
-            return None
+                if not (bw >= 24 and bh >= 8 and bw >= 0.06 * rw and 1.2 <= bw / float(bh) <= 8.0):
+                    continue                                      # must LOOK like a plate
+                if not self._plate_belongs((x1, y1, x2, y2), origin, head_bbox, moto_bbox):
+                    continue                                      # and belong to THIS rider
+                score = float(d.confidence)
+                if head_bbox is not None:                         # prefer the one right under the rider
+                    hx1, _a, hx2, _b = head_bbox
+                    score -= 0.15 * abs(origin[0] + (x1 + x2) / 2.0 - (hx1 + hx2) / 2.0) / max(hx2 - hx1, 1)
+                if best_score is None or score > best_score:
+                    best, best_score = (x1, y1, x2, y2), score
+            return best
         except Exception as e:
             print(f"[PlateReader] locate error: {e}")
             return None
@@ -478,8 +487,8 @@ class PlateReader:
           found=False -> not located; returns the zoomed, enhanced motorcycle area instead
         """
         regions = self._regions(frame, moto_bbox, head_bbox)
-        for region, _ref_w in regions:
-            box = self.locate_plate(region)
+        for region, _ref_w, org in regions:
+            box = self.locate_plate(region, org, head_bbox, moto_bbox)
             if box:
                 x1, y1, x2, y2 = box
                 bw, bh = x2 - x1, y2 - y1
@@ -503,7 +512,7 @@ class PlateReader:
         alpr = _get_alpr()
         lines.append("  fast-alpr: " + ("installed" if alpr else "NOT installed  (pip install \"fast-alpr[onnx]\")"))
         if alpr is not None:
-            for ri, (region, _w) in enumerate(self._regions(frame, moto_bbox, head_bbox)):
+            for ri, (region, _w, _o) in enumerate(self._regions(frame, moto_bbox, head_bbox)):
                 try:
                     res = alpr.predict(region)
                 except Exception as e:
@@ -511,15 +520,17 @@ class PlateReader:
                 lines.append(f"  fast-alpr region {ri}: {len(res)} plate box(es) found")
                 for r in res:
                     t = r.ocr.text if r.ocr else None
+                    bb = r.detection.bounding_box
+                    mine = self._plate_belongs((int(bb.x1), int(bb.y1), int(bb.x2), int(bb.y2)), _o, head_bbox, moto_bbox)
                     fit = fit_plate(t) if t else None
-                    lines.append(f"      det conf={r.detection.confidence:.2f}  text={t!r}  "
+                    lines.append(f"      det conf={r.detection.confidence:.2f}  " + ("" if mine else "[IGNORED: not this rider's plate] ") + f"text={t!r}  "
                                  + (f"-> valid plate {fit[0]}" if fit else
                                   ("-> PARTIAL (too short, need " + ",".join(map(str, sorted(ALLOWED_LENGTHS or []))) + " chars)"
                                    if (t and fit_plate(t, lengths=None)) else "-> not a valid Indian plate")))
         reader = _get_reader()
         if reader is None:
             return lines + ["EasyOCR not available"]
-        for ri, (region, ref_w) in enumerate(self._regions(frame, moto_bbox, head_bbox)):
+        for ri, (region, ref_w, _o) in enumerate(self._regions(frame, moto_bbox, head_bbox)):
             for ci, (crop, zoom) in enumerate(self._plate_crops(region, ref_w)):
                 for vi, variant in enumerate(self._variants(crop, zoom)):
                     if out_dir is not None:
@@ -550,30 +561,68 @@ class PlateReader:
             return None
         return frame[y1:y2, x1:x2]
 
+    @staticmethod
+    def _crop_o(frame, x1, y1, x2, y2):
+        """Like _crop but also returns the crop's top-left corner in the frame: (crop, ox, oy)."""
+        H, W = frame.shape[:2]
+        x1, y1 = max(0, int(x1)), max(0, int(y1))
+        x2, y2 = min(W, int(x2)), min(H, int(y2))
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            return None, 0, 0
+        return frame[y1:y2, x1:x2], x1, y1
+
+    @staticmethod
+    def _plate_belongs(box, origin, head_bbox, moto_bbox):
+        """
+        Does a plate box (in region coordinates) plausibly belong to THIS rider's bike?
+        Rejects plates of other vehicles in view (e.g. the goods truck behind the rider).
+        Rule: horizontally in line with the rider's head, and below the head.
+        """
+        x1, y1, x2, y2 = box
+        ox, oy = origin
+        pcx, pcy = ox + (x1 + x2) / 2.0, oy + (y1 + y2) / 2.0
+        if head_bbox is not None:
+            hx1, hy1, hx2, hy2 = head_bbox
+            hw, hh = max(hx2 - hx1, 1), max(hy2 - hy1, 1)
+            if abs(pcx - (hx1 + hx2) / 2.0) > 2.5 * hw:
+                return False
+            return hy2 - 0.5 * hh <= pcy <= hy2 + 8 * hh
+        if moto_bbox is not None:                     # no head known: must be inside the middle of the bike box
+            mx1, my1, mx2, my2 = moto_bbox
+            mw, mh = max(mx2 - mx1, 1), max(my2 - my1, 1)
+            return mx1 + 0.1 * mw <= pcx <= mx2 - 0.1 * mw and my1 <= pcy <= my2 + 0.1 * mh
+        return True
+
     def _regions(self, frame, moto_bbox, head_bbox):
         """
         Where could the plate be? It depends on camera angle, so don't guess one spot:
-          1) the whole motorcycle box (+margin)  - front or rear plates, any height
-          2) the area below the rider's head     - front plates seen from above
-        Returns [(crop, reference_width)]. reference_width (the bike's width) decides how
-        much to zoom in, because plate text is a roughly fixed fraction of it.
+          1) the motorcycle box (+margin), limited to the RIDER'S COLUMN when the head is known,
+             so other vehicles beside/behind (a truck, an auto) are not in the picture
+          2) the area below the rider's head - front plates seen from above
+        Returns [(crop, reference_width, (origin_x, origin_y))]. reference_width decides how much
+        to zoom in, because plate text is a roughly fixed fraction of the bike's width.
         """
         regs = []
         if moto_bbox is not None:
             x1, y1, x2, y2 = moto_bbox
             w, h = x2 - x1, y2 - y1
             if w >= self.MIN_MOTO_W and h >= self.MIN_MOTO_H:
-                c = self._crop(frame, x1 - 0.15 * w, y1 - 0.05 * h,
-                               x2 + 0.15 * w, y2 + 0.10 * h)
+                rx1, rx2 = x1 - 0.15 * w, x2 + 0.15 * w
+                if head_bbox is not None:
+                    hx1, _hy1, hx2, _hy2 = head_bbox
+                    hcx, hw = (hx1 + hx2) / 2.0, max(hx2 - hx1, 1)
+                    half = max(3.0 * hw, 0.35 * w)             # at least ~70% of the bike's width
+                    rx1, rx2 = max(rx1, hcx - half), min(rx2, hcx + half)
+                c, ox, oy = self._crop_o(frame, rx1, y1 - 0.05 * h, rx2, y2 + 0.10 * h)
                 if c is not None:
-                    regs.append((c, float(w)))
+                    regs.append((c, float(min(w, rx2 - rx1)), (ox, oy)))
         if head_bbox is not None:
             hx1, hy1, hx2, hy2 = head_bbox
             hw, hh = hx2 - hx1, hy2 - hy1
             cx = (hx1 + hx2) / 2.0
-            c = self._crop(frame, cx - 2.5 * hw, hy2, cx + 2.5 * hw, hy2 + 5 * hh)
+            c, ox, oy = self._crop_o(frame, cx - 2.5 * hw, hy2, cx + 2.5 * hw, hy2 + 5 * hh)
             if c is not None:
-                regs.append((c, 4.5 * float(hw)))
+                regs.append((c, 4.5 * float(hw), (ox, oy)))
         return regs
 
     def _plate_crops(self, region, ref_w):
